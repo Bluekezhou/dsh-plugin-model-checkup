@@ -1,0 +1,183 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { BANK, grade } from './bank.mjs';
+
+export const inject = ['llm', 'typertGateway', 'profileContext'];
+class InputError extends Error {}
+const check = (v, message) => { if (!v) throw new InputError(message); };
+const copy = structuredClone;
+const full = run => run?.kind === 'start' || run?.kind === 'retest';
+const valid = a => a?.status === 'pass' || a?.status === 'fail';
+const qfirst = (run, id) => run?.attempts.find(a => a.questionId === id);
+const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
+function configOf(input) {
+  check(input && typeof input === 'object' && !Array.isArray(input), '需要模型配置');
+  const out = {};
+  for (const key of ['provider','model','reasoningEffort']) {
+    if (key === 'reasoningEffort' && input[key] == null) continue;
+    check(typeof input[key] === 'string' && input[key].length > 0 && input[key].length <= 256, '模型或推理配置无效'); out[key] = input[key];
+  }
+  if (input.temperature != null) { check(Number.isFinite(input.temperature) && input.temperature >= 0 && input.temperature <= 2, 'temperature 无效'); out.temperature = input.temperature; }
+  if (input.maxTokens != null) { check(Number.isSafeInteger(input.maxTokens) && input.maxTokens > 0 && input.maxTokens <= 131072, 'maxTokens 无效'); out.maxTokens = input.maxTokens; }
+  return out;
+}
+const scoreVersion = q => `${q.id}@${q.version}`;
+const reasons = { interrupted:'宿主已中断', cancelled:'已取消', timeout:'请求超时', 'max-tokens':'输出被截断', error:'模型请求失败', limited:'渠道限流', empty:'无有效正文', missing:'响应缺少结束标记', unavailable:'评分器版本不可用', oversized:'输出超过存储上限', 'tool-calls':'模型返回了工具调用', aborted:'上游已取消' };
+function updateComparison(run, base, source) {
+  run.comparison = run.questions.map(({id}) => {
+    const first = qfirst(run.kind === 'confirm' ? source : run, id), old = qfirst(base,id);
+    const votes = run.kind === 'confirm' ? [first, ...run.attempts.filter(a => a.questionId === id)] : [];
+    const change = !run.comparable || !valid(first) || !valid(old) ? 'unavailable' : old.status === first.status ? 'stable' : old.status === 'pass' ? 'regressed' : 'improved';
+    return {questionId:id, change, persistent:change === 'regressed' && votes.length === 3 && votes.every(valid) && votes.filter(a=>a.status==='fail').length>=2};
+  });
+}
+
+// Each committed question is a complete SQLite record update. A separate SQLite
+// ownership lock is released by the OS on crash, before the next host recovers.
+export function openStore(profileDir) {
+  const dir=join(profileDir,'dsh-plugin-model-checkup'); mkdirSync(dir,{recursive:true,mode:0o700});
+  const lease=new DatabaseSync(join(dir,'host-lock.sqlite')); let db;
+  try {
+    lease.exec('BEGIN IMMEDIATE'); db=new DatabaseSync(join(dir,'history.sqlite'));
+    db.exec('PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS baseline (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);');
+    const write=db.prepare('INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+    return {load:()=>({runs:db.prepare('SELECT data FROM runs ORDER BY rowid DESC').all().map(row=>JSON.parse(row.data)),baselineId:db.prepare('SELECT id FROM baseline').get()?.id??null}),save:r=>write.run(r.id,JSON.stringify(r)),baseline:id=>db.prepare('INSERT OR REPLACE INTO baseline VALUES (1,?)').run(id),close(){try{db.close();}finally{lease.close();}}};
+  } catch(e) {db?.close();lease.close();throw e;}
+}
+
+export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000}) {
+  const state=store.load(); let active=null,starting=false,closed=false,storeFault=false;
+  const lifetime=new AbortController(), admissions=new Map();
+  const find=id=>state.runs.find(r=>r.id===id);
+  for(const run of state.runs) if(run.status==='running'){run.status='interrupted';run.endedAt=Date.now();store.save(run);}
+  const epoch=randomUUID(), changed=new Map(); let revision=0;
+  const save=run=>{try{store.save(run);}catch(e){storeFault=true;throw e;}finally{changed.set(run.id,++revision);}};
+  function snapshot(token) {
+    const prefix=epoch+':', tail=typeof token==='string' && token.startsWith(prefix)?token.slice(prefix.length):'';
+    const since=/^(0|[1-9]\d{0,15})$/.test(tail)?Number(tail):-1;
+    if(since===revision)return {unchanged:true};
+    const meta={baselineId:state.baselineId,activeId:active?.run.id??null,revision:prefix+revision};
+    if(since>=0 && since<revision)return {...meta,changes:true,runs:copy(state.runs.filter(r=>(changed.get(r.id)??0)>since))};
+    return {...meta,runs:copy(state.runs)};
+  }
+  async function attempt(run,q,signal) {
+    const since=Date.now(), deadline=AbortSignal.timeout(timeoutMs), joined=AbortSignal.any([signal,deadline]);
+    let finish='missing',usage=null,actualConfig=null; const blocks=new Map(); let size=0;
+    try {
+      const p=await llm.prepareCall(run.config,joined); joined.throwIfAborted();
+      actualConfig=configOf(p.config);
+      if(hash(actualConfig)!==hash(run.config)) {run.comparable=false;run.configDrift=true;}
+      const messages=[{role:'user',content:[{type:'text',text:q.prompt}]}];
+      for await(const c of p.stream({...p.config,messages,signal:joined})) {
+        joined.throwIfAborted();
+        if(c.type==='text-delta' || (c.type==='block-end' && c.block?.type==='text')) {
+          const old=blocks.get(c.index)||'', t=c.type==='text-delta'?old+c.text:c.block.text;
+          size+=t.length-old.length; if(size>65536){finish='oversized';break;} blocks.set(c.index,t);
+        } else if(c.type==='usage') usage=Object.fromEntries(['inputTokens','outputTokens','totalTokens','reasoningTokens','cacheReadTokens','cacheWriteTokens'].filter(k=>Number.isFinite(c.usage?.[k])).map(k=>[k,c.usage[k]]));
+        else if(c.type==='finish') {finish=c.reason.failure?.status===429?'limited':c.reason.kind;break;}
+      }
+    } catch(e) {finish=e?.status===429?'limited':'error';}
+    if(signal.aborted) finish='cancelled'; else if(deadline.aborted) finish='timeout';
+    const text=[...blocks.entries()].sort((a,b)=>a[0]-b[0]).map(x=>x[1]).join('');
+    if(finish==='stop'&&!text.trim())finish='empty';
+    const current=bank.find(x=>x.id===q.id);
+    if(finish==='stop' && (!current || scoreVersion(current)!==scoreVersion(q)))finish='unavailable';
+    const g=finish==='stop'?judge(q.id,text):null;
+    return {questionId:q.id,status:g?(g.pass?'pass':'fail'):'unavailable',reason:g?.reason??reasons[finish]??'未完成',text,finish,usage,actualConfig,durationMs:Date.now()-since};
+  }
+  async function execute(job) {
+    const {run,ctrl}=job, rounds=run.kind==='confirm'?2:1;
+    try {
+      for(const q of run.questions) for(let i=0;i<rounds;i++) {
+        if(ctrl.signal.aborted)break;
+        run.attempts.push(await attempt(run,q,ctrl.signal));
+        updateComparison(run,find(run.baselineId),find(run.sourceId)); save(run);
+      }
+      run.status=ctrl.signal.aborted?(closed?'interrupted':'cancelled'):'completed';
+    } catch {run.status='interrupted';}
+    finally {run.endedAt=Date.now();try{save(run);}catch{/* fail closed on further writes */} active=null;}
+  }
+  async function launch(b) {
+    check(typeof b.requestId==='string'&&/^[\w-]{1,100}$/.test(b.requestId),'需要有效的操作编号');
+    const prior=state.runs.find(r=>r.requestId===b.requestId);
+    if(prior) return {runId:prior.id};
+    check(!active&&!starting,'已有检测正在启动或运行'); starting=true;
+    try {
+      const replay=b.action!=='start', source=replay?find(b.runId):null;
+      if(replay)check(source && source.status!=='running','找不到已结束的来源运行');
+      if(b.action==='retest')check(full(source)&&source.questions.every(q=>valid(qfirst(source,q.id))),'基线必须是完整有效的运行');
+      const base=b.action==='retest'?source:find(replay?source.baselineId:state.baselineId);
+      const requested=configOf(replay?source.requested:b.config);
+      check(llm.listProviders().some(x=>x.id===requested.provider),'渠道不在当前模型目录');
+      check((await llm.listModels(requested.provider)).some(x=>x.id===requested.model),'模型不在当前渠道目录');
+      const config=configOf(await llm.resolveCallConfig(replay?source.config:requested,lifetime.signal));
+      let questions=copy(replay?source.questions:bank);
+      if(b.action==='confirm'||b.action==='retry') {
+        check(full(source),'请选择首测或复测记录');
+        check(Array.isArray(b.questionIds)&&b.questionIds.length>0&&b.questionIds.length<=questions.length,'请选择有效题目');
+        const ids=new Set(b.questionIds); questions=questions.filter(q=>ids.has(q.id));
+        check(questions.length===b.questionIds.length,'题号重复或不存在');
+        for(const q of questions) {
+          if(b.action==='retry')check(!valid(qfirst(source,q.id)),'只能重试未完成题');
+          else {
+            check(source.comparable && source.comparison.some(c=>c.questionId===q.id&&c.change==='regressed'),'只能确认同条件下首次退步的题');
+            check(!state.runs.some(r=>r.kind==='confirm' && r.sourceId===source.id && r.status!=='running' && r.comparable && r.attempts.filter(a=>a.questionId===q.id&&valid(a)).length===2),'该题已有确认记录');
+          }
+        }
+      }
+      const snapshot=replay?source.questions:questions;
+      const fingerprint=hash([requested,config,'',snapshot.map(q=>[q.id,q.prompt,q.expected,q.version]),snapshot.map(q=>scoreVersion(bank.find(x=>x.id===q.id)??{id:q.id,version:null}))]);
+      check(!closed,'宿主已停止');
+      const run={id:randomUUID(),requestId:b.requestId,kind:b.action,status:'running',sourceId:source?.id??null,baselineId:base?.id??null,comparable:!!base&&!base.configDrift&&base.fingerprint===fingerprint,fingerprint,comparison:[],config,requested,system:'',questions,attempts:[],startedAt:Date.now(),endedAt:null};
+      updateComparison(run,base,source);save(run);state.runs.unshift(run);
+      const job=active={run,ctrl:new AbortController()};job.done=execute(job);return {runId:run.id};
+    } finally {starting=false;}
+  }
+  async function invoke(b) {
+    check(!closed,'宿主已停止');check(b&&typeof b==='object'&&!Array.isArray(b),'请求无效');
+    if(b.action==='state')return snapshot(b.revision);
+    if(b.action==='catalog')return {providers:llm.listProviders().map(({id,name})=>({id,name}))};
+    if(b.action==='models'||b.action==='efforts') {
+      check(typeof b.provider==='string'&&llm.listProviders().some(p=>p.id===b.provider),'渠道不存在');
+      const models=await llm.listModels(b.provider);
+      if(b.action==='models')return {models:models.map(({id,name})=>({id,name}))};
+      check(models.some(m=>m.id===b.model),'模型不存在');const info=await llm.resolveModelInfo(b.provider,b.model,lifetime.signal);
+      return {efforts:(info.reasoning?.efforts??[]).map(({id,name})=>({id,name})),defaultEffort:info.reasoning?.defaultEffort??null};
+    }
+    if(b.action==='cancel'){check(active?.run.id===b.runId && active,'此运行不在进行中');active.ctrl.abort();return {runId:b.runId};}
+    check(!storeFault,'存储写入失败，已暂停创建检测');
+    if(b.action==='baseline') {
+      const r=find(b.runId);check(full(r)&&r.status==='completed'&&r.questions.every(q=>valid(qfirst(r,q.id))),'只有全部题获得有效回答才可设为基线');
+      if(state.baselineId!==r.id){store.baseline(r.id);state.baselineId=r.id;revision++;}return {runId:r.id};
+    }
+    check(['start','retest','confirm','retry'].includes(b.action),'未知操作');
+    const existing=admissions.get(b.requestId);if(existing)return existing;
+    const admission=launch(b); admissions.set(b.requestId,admission);
+    try{return await admission;}finally{admissions.delete(b.requestId);}
+  }
+  return {invoke,idle:async()=>{await active?.done;},async close(){if(closed)return;closed=true;lifetime.abort();active?.ctrl.abort();await active?.done;store.close();}};
+}
+
+export function bindRemote(ctx, engine, {Remote, RemoteError, TypertRemoteService}) {
+  class ModelCheckup extends TypertRemoteService {
+    constructor(context) {
+      super(context,'modelCheckup');
+      Remote(ModelCheckup.prototype.invoke,{kind:'method',name:'invoke',static:false,private:false,addInitializer:fn=>fn.call(this)});
+    }
+    async invoke(body) {
+      if(this.ctx.invocation?.peer?.principal?.kind!=='owner')throw new RemoteError('remote-access/denied','模型体检仅对当前 profile 所有者开放',{action:'modelCheckup/invoke',reason:'owner-only'});
+      try{return await engine.invoke(body);}catch(e){throw new RemoteError('model-checkup/rejected',e instanceof InputError?e.message:'宿主或模型配置不可用，请检查服务状态。',{});}
+    }
+  }
+  return new ModelCheckup(ctx);
+}
+
+export async function apply(ctx) {
+  const protocol=await import('@deepseek-ai/dsh-typert-protocol');
+  const store=openStore(ctx.profileContext.dir);let engine;
+  try {engine=createEngine({llm:ctx.llm,store});}catch(e){store.close();throw e;}
+  ctx.effect(()=>()=>engine.close());
+  bindRemote(ctx,engine,protocol);
+}

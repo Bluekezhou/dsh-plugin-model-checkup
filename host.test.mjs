@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createEngine, openStore, bindRemote } from './host.mjs';
+import { BANK } from './bank.mjs';
+
+const config={provider:'demo',model:'test'};
+function fixture(t, options={}) {
+  const dir=mkdtempSync(join(tmpdir(),'model-checkup-test-')); const calls=[]; let answer=(q)=>q.expected;
+  const llm={listProviders:()=>[{id:'demo',name:'Demo'}],listModels:async()=>[{id:'test',name:'Test'}],resolveModelInfo:async()=>({reasoning:{efforts:[{id:'low',name:'Low'}],defaultEffort:'low'}}),resolveCallConfig:async c=>({reasoningEffort:'low',...c}),prepareCall: async c=>({config:c,async *stream(o){
+    calls.push(o);const q=BANK.find(x=>x.prompt===o.messages[0].content[0].text);const result=await answer(q,o,calls.length);
+    yield {type:'reasoning-delta',text:'hidden'};
+    if(typeof result==='string'){yield {type:'text-delta',index:0,text:result};yield {type:'block-end',index:0,block:{type:'text',text:result}};yield {type:'usage',usage:{inputTokens:4,outputTokens:2}};yield {type:'finish',reason:{kind:'stop'}};}
+    else for(const chunk of result)yield chunk;
+  }})};
+  const engine=createEngine({llm,store:openStore(dir),...options});t.after(async()=>{await engine.close();rmSync(dir,{recursive:true,force:true});});
+  let key=0;const go=async(action,b={})=>{const {runId}=await engine.invoke({action,requestId:String(++key),...b});await engine.idle();return (await engine.invoke({action:'state'})).runs.find(x=>x.id===runId);};
+  return {engine,calls,dir,go,llm,setAnswer:f=>{answer=f;}};
+}
+test('真实 SQLite 逐题存储，回退、限流、重试、两次确认分开统计',async t=>{
+  const f=fixture(t);const baseline=await f.go('start',{config});assert.equal(baseline.attempts.filter(a=>a.status==='pass').length,8);assert.equal(baseline.comparable,false);
+  assert.deepEqual(f.calls[0].messages,[{role:'user',content:[{type:'text',text:BANK[0].prompt}]}]);assert.equal(f.calls[0].tools,undefined);assert.equal(baseline.attempts[0].text,BANK[0].expected);
+  await f.engine.invoke({action:'baseline',runId:baseline.id});f.setAnswer(q=>['money','order'].includes(q.id)?'错':q.id==='edge'?[{type:'finish',reason:{kind:'error',failure:{status:429,message:'SECRET=abc'}}}]:q.expected);
+  const r=await f.go('retest',{runId:baseline.id});assert.equal(r.comparable,true);assert.equal(r.attempts.filter(a=>a.status==='pass').length,5);assert.equal(r.comparison.filter(c=>c.change==='regressed').length,2);assert.equal(r.attempts.at(-1).finish,'limited');assert.equal(r.attempts.at(-1).usage,null);assert.ok(!JSON.stringify(r).includes('SECRET'));
+  await assert.rejects(f.engine.invoke({action:'baseline',runId:r.id}),/有效/);
+  const confirm=await f.go('confirm',{runId:r.id,questionIds:['money']});assert.equal(confirm.attempts.length,2);assert.equal(confirm.comparison[0].persistent,true);
+  await assert.rejects(f.go('confirm',{runId:r.id,questionIds:['money']}),/已有确认/);
+  await assert.rejects(f.go('confirm',{runId:r.id,questionIds:['edge']}),/首次退步/);
+  f.setAnswer(q=>q.expected);const retry=await f.go('retry',{runId:r.id,questionIds:['edge']});assert.equal(retry.attempts[0].status,'pass');assert.equal(retry.attempts.length,1);
+  const different=await f.go('start',{config:{...config,temperature:1}});assert.equal(different.comparable,false);assert.ok(different.comparison.every(c=>c.change==='unavailable'));
+  await f.engine.close();const db=openStore(f.dir);try{assert.equal(db.load().baselineId,baseline.id);assert.equal(db.load().runs[0].id,different.id);}finally{db.close();}
+});
+test('取消在飞请求，两个同时启动的同一操作只派发一题',async t=>{
+  const f=fixture(t);let started;const waiting=new Promise(r=>started=r);
+  f.setAnswer((q,o)=>new Promise((_,reject)=>{started();o.signal.addEventListener('abort',()=>reject(o.signal.reason),{once:true});}));
+  const b={action:'start',requestId:'same',config};const [a,c]=await Promise.all([f.engine.invoke(b),f.engine.invoke(b)]);assert.deepEqual(a,c);await waiting;
+  await assert.rejects(f.engine.invoke({...b,requestId:'different'}),/正在/);await f.engine.invoke({action:'cancel',runId:a.runId});await f.engine.idle();
+  assert.equal(f.calls.length,1);const s=await f.engine.invoke({action:'state'});assert.equal(s.activeId,null);assert.equal(s.runs[0].status,'cancelled');assert.equal(s.runs[0].attempts[0].finish,'cancelled');
+  assert.deepEqual(await f.engine.invoke(b),a);
+});
+test('只以同一次确认的两个有效答案形成三票，未完成确认记录保留',async t=>{
+  const f=fixture(t);const baseline=await f.go('start',{config});await f.engine.invoke({action:'baseline',runId:baseline.id});f.setAnswer(()=> '错');const source=await f.go('retest',{runId:baseline.id});
+  const body={runId:source.id,questionIds:['money']};let n=0;f.setAnswer(()=>++n===1?'错':[]);const partial=await f.go('confirm',body);assert.equal(partial.comparison[0].persistent,false);
+  f.setAnswer(q=>q.expected);const complete=await f.go('confirm',body);assert.equal(complete.comparison[0].persistent,false);assert.equal(complete.attempts.filter(a=>a.status==='pass').length,2);
+  assert.deepEqual((await f.engine.invoke({action:'state'})).runs.find(r=>r.id===partial.id),partial);await assert.rejects(f.go('confirm',body),/已有确认/);
+});
+test('revision 增量返回变更记录、基线和 activeId，无效或重启返回全量',async t=>{
+  const f=fixture(t);const state=revision=>f.engine.invoke({action:'state',revision});const init=await state();assert.deepEqual(await state(init.revision),{unchanged:true});
+  const baseline=await f.go('start',{config});const first=await state(init.revision);assert.equal(first.changes,true);assert.deepEqual(first.runs.map(r=>r.id),[baseline.id]);assert.equal(first.activeId,null);
+  await f.engine.invoke({action:'baseline',runId:baseline.id});const meta=await state(first.revision);assert.equal(meta.baselineId,baseline.id);assert.deepEqual(meta.runs,[]);
+  let resume;const blocked=new Promise(r=>resume=r);f.setAnswer(async q=>{await blocked;return q.expected;});const {runId}=await f.engine.invoke({action:'retest',requestId:'next',runId:baseline.id});
+  const next=await state(meta.revision);assert.equal(next.activeId,runId);assert.equal(next.runs[0].status,'running');resume();await f.engine.idle();const last=await state(next.revision);assert.equal(last.activeId,null);assert.equal(last.runs[0].status,'completed');assert.equal(last.runs.length,1);
+  assert.deepEqual(await state(last.revision),{unchanged:true});for(const bad of ['bogus',last.revision.replace(/:[0-9]+$/,':9999999999999999'),false]){const s=await state(bad);assert.equal(s.changes,undefined);assert.equal(s.runs.length,2);}
+  await f.engine.close();const revived=createEngine({llm:f.llm,store:openStore(f.dir)});try{const s=await revived.invoke({action:'state',revision:last.revision});assert.equal(s.runs.length,2);assert.equal(s.changes,undefined);assert.notEqual(s.revision,last.revision);}finally{await revived.close();}
+});
+test('截断、无正文和缺少结束标志不会被判为答错',async t=>{
+  const f=fixture(t);f.setAnswer(q=>q.id==='money'?[{type:'text-delta',index:0,text:'部分'},{type:'finish',reason:{kind:'max-tokens'}}]:q.id==='lines'?[]:'');
+  const r=await f.go('start',{config});assert.ok(r.attempts.every(a=>a.status==='unavailable'));assert.equal(r.attempts[0].text,'部分');assert.equal(r.attempts[0].finish,'max-tokens');assert.equal(r.attempts[3].finish,'missing');assert.equal(r.attempts[1].finish,'empty');
+});
+test('重放历史题面；评分版本变化不产生退步判断',async t=>{
+  const f=fixture(t);const r=await f.go('start',{config});await f.engine.invoke({action:'baseline',runId:r.id});await f.engine.close();
+  const bank=BANK.map((q,i)=>i?q:{...q,version:'2',prompt:'新版提示'});
+  const upgraded=createEngine({llm:f.llm,store:openStore(f.dir),bank});
+  try {await upgraded.invoke({action:'retest',runId:r.id,requestId:'upgrade'});await upgraded.idle();const replay=(await upgraded.invoke({action:'state'})).runs[0];
+    assert.equal(f.calls[8].messages[0].content[0].text,BANK[0].prompt);assert.equal(replay.comparable,false);assert.equal(replay.attempts[0].finish,'unavailable');
+  }finally{await upgraded.close();}
+});
+test('RPC 所有操作都检查调用者身份，非所有者不会触达业务层',async()=>{
+  let calls=0;const ctx={};class Service{constructor(context,namespace){this.ctx=context;assert.equal(namespace,'modelCheckup');}}class Err extends Error{constructor(code,message){super(message);this.code=code;}}
+  const remote=bindRemote(ctx,{invoke:async b=>{calls++;return b;}},{Remote:()=>{},RemoteError:Err,TypertRemoteService:Service});
+  for(const kind of [undefined,'guest']){ctx.invocation={peer:{principal:{kind}}};for(const action of ['catalog','state','start','cancel','baseline'])await assert.rejects(remote.invoke({action}),{code:'remote-access/denied'});}
+  assert.equal(calls,0);ctx.invocation.peer.principal.kind='owner';assert.deepEqual(await remote.invoke({action:'state'}),{action:'state'});
+});
+test('崩溃恢复仅标记中断，活跃所有者持锁防止第二宿主接管',async t=>{
+  const f=fixture(t); assert.throws(()=>openStore(f.dir),/lock/i);await f.engine.close();
+  const db=openStore(f.dir);db.save({id:'crashed',status:'running',attempts:[]});db.close();
+  const recovered=createEngine({store:openStore(f.dir),llm:f.llm});try{const state=await recovered.invoke({action:'state'});assert.equal(state.runs[0].status,'interrupted');assert.equal(f.calls.length,0);}finally{await recovered.close();}
+});
