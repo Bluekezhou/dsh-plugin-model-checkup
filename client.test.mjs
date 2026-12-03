@@ -20,7 +20,7 @@ function setup(initial,overrides={}){
  }
  const c={window:{__ModuleLoader__:{load(def){slot=def.factory(()=>hooks);}}},crypto:webcrypto,AbortController,clearTimeout:id=>timers.delete(id),setTimeout:(fn)=>{const id=++tid;timers.set(id,fn);return id;}};
  vm.runInNewContext(source,c);const t=k=>words.zh[k]??k;
- const data=structuredClone(initial),rpc={async call(path,method,{args:{body}},signal){assert.equal(path,'/api');assert.equal(method,'modelCheckup/invoke');calls.push(structuredClone(body));if(overrides[body.action])return overrides[body.action](body,data,signal);return {ok:true,value:structuredClone(({state:data,catalog:{providers:[{id:'p',name:'Provider'}]},models:{models:[{id:'m',name:'Model'}]},efforts:{efforts:[{id:'high',name:'High'}]}})[body.action]??{runId:body.runId??'first'})};}};
+ const data=structuredClone(initial),rpc={async call(path,method,{args:{body}},signal){assert.equal(path,'/api');assert.equal(method,'modelCheckup/invoke');calls.push(structuredClone(body));if(overrides[body.action])return overrides[body.action](body,data,signal);return {ok:true,value:structuredClone(({state:data,catalog:{manualReview:1,providers:[{id:'p',name:'Provider'}]},models:{models:[{id:'m',name:'Model'}]},efforts:{efforts:[{id:'high',name:'High'}]}})[body.action]??{runId:body.runId??'first'})};}};
  slot.apply({effect:f=>f(),locale:{register(_,s){words=s;},bind:()=>t},connection:{rpc},slots:{inject:(_,fn)=>fn(),register:(spec,view)=>slots.push({spec,view})}});
  const panel=slots.find(x=>x.spec.name==='main'),props={...panel.spec.inject(),t};
  async function flush(){for(let k=0;k<32;k++){if(dirty){dirty=false;seen=new Set();tree=render(hooks.createElement(panel.view,props));for(const [key,f] of mounted)if(!seen.has(key)){for(const v of f)v?.stop?.();mounted.delete(key);}const q=queue;queue=[];q.forEach(fn=>fn());}await new Promise(resolve=>setImmediate(resolve));if(!dirty)return;}throw Error('render did not settle');}
@@ -54,4 +54,30 @@ test('regressions first; confirmation and incomplete retry use separate explicit
 });
 test('incomparable configuration never offers regression confirmation',async()=>{
  const base=run('base',{edge:'pass'}),sample=run('run',{edge:'fail'},{baselineId:'base',comparison:[{questionId:'edge',change:'regressed'}]});const h=setup({runs:[sample,base],baselineId:'base',activeId:null});await h.flush();await h.click('结果');assert.ok(h.text().includes('条件不同'));assert.equal(h.find('button','独立确认 · 0 次调用'),undefined);h.close();
+});
+
+
+test('manual mode requires at least one question, displays cost, and sends only the selected ids',async()=>{
+ const h=setup(empty,{start:async()=>({ok:true,value:{runId:'manual'}})});await h.flush();await h.click('人工评审');
+ const boxes=()=>h.nodes().filter(n=>n.type==='input'&&n.props.type==='checkbox');assert.equal(boxes().length,7);assert.ok(h.text().includes('7 次调用'));
+ for(const n of boxes())n.props.onChange({target:{checked:false}});await h.flush();assert.ok(h.find('button','运行所选题目').props.disabled);assert.ok(h.text().includes('请至少选择一道题'));
+ const submit=()=>h.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});submit();assert.equal(h.calls.filter(x=>x.action==='start').length,0);
+ boxes()[0].props.onChange({target:{checked:true}});boxes()[4].props.onChange({target:{checked:true}});await h.flush();assert.ok(h.text().includes('2 次调用'));submit();await h.flush();const req=h.calls.find(x=>x.action==='start');assert.equal(req.mode,'manual');assert.deepEqual(req.questionIds,['milk','html']);assert.deepEqual(req.config,{provider:'p',model:'m'});h.close();
+});
+test('manual history shows separate report, inert answer, review hints and editable saved verdict',async()=>{
+ const r=run('manual',{milk:'review',html:'unavailable'},{mode:'manual'});r.questions[0].title='牛奶测试';r.questions[0].expected='检查最终英寸数。';r.attempts[0].autoHint='提示：匹配 46.24';r.attempts[0].review={verdict:'pending',note:'原备注'};r.attempts[1].text='<script>alert(42)</script>';
+ let fail=true;const h=setup({...empty,runs:[r]},{review:async(body,data)=>{if(fail){fail=false;return {ok:false,error:{message:'保存失败'}};}data.runs[0].attempts[0].review={verdict:body.verdict,note:body.note};return {ok:true,value:{runId:body.runId}};}});
+ await h.flush();await h.click('历史');assert.ok(h.text().includes('人工评审'));await h.click('查看结果');assert.ok(h.text().includes('人工评审报告'));assert.ok(h.text().includes('检查最终英寸数。'));assert.ok(h.text().includes('提示：匹配 46.24'));assert.ok(h.text().includes('<script>alert(42)</script>'));assert.equal(h.nodes().filter(n=>['iframe','script'].includes(n.type)).length,0);
+ assert.equal(h.find('button','设为基线'),undefined);assert.equal(h.find('dt','有效回答'),undefined);assert.ok(h.find('button','导出本次报告'));assert.equal(h.nodes().filter(n=>n.type==='textarea').length,1);
+ const item=type=>h.nodes().find(x=>x.type===type);assert.equal(item('textarea').props.value,'原备注');item('select').props.onChange({target:{value:'pass'}});await h.flush();item('textarea').props.onChange({target:{value:'验证了答案'}});await h.flush();await h.click('保存评审');assert.ok(h.text().includes('保存失败'));assert.equal(item('textarea').props.value,'验证了答案');await h.click('保存评审');assert.ok(h.text().includes('评审已保存'));assert.deepEqual(h.calls.filter(x=>x.action==='review').at(-1),{action:'review',runId:'manual',questionId:'milk',verdict:'pass',note:'验证了答案'});
+ await h.click('历史');await h.click('查看结果');assert.equal(item('select').props.value,'pass');assert.equal(item('textarea').props.value,'验证了答案');h.close();
+});
+
+test('visual review displays SVG and binary map; HTML plays and closes without another model call',async()=>{
+ const r=run('art',{svg:'review',html:'review',map:'review'},{mode:'manual'});r.attempts[0].text='```svg\n<svg viewBox="0 0 8 8"><circle r="3"/></svg>\n```';r.attempts[1].text='```html\n<div>bird</div>\n```';r.attempts[2].text=Array(90).fill(Array(180).fill('0').join(',')).join('\n');const h=setup({...empty,runs:[r]});await h.flush();await h.click('历史');await h.click('查看结果');assert.ok(h.nodes().some(n=>n.type==='img'&&n.props.src.startsWith('data:image/svg+xml')));assert.ok(h.nodes().some(n=>n.type==='svg'&&n.props.viewBox==='0 0 180 90'));await h.click('播放 HTML 动画');const f=h.nodes().find(n=>n.type==='iframe');assert.equal(f.props.sandbox,'allow-scripts');assert.ok(f.props.srcDoc.includes('<div>bird</div>'));await h.click('关闭预览');assert.ok(!h.nodes().some(n=>n.type==='iframe'));assert.ok(!h.calls.some(b=>b.action==='start'));h.close();
+});
+test('legacy host keeps manual mode disabled and never submits a manual request',async()=>{
+ for(const manualReview of [undefined,0,'1']){
+  const h=setup(empty,{catalog:async()=>({ok:true,value:{manualReview,providers:[{id:'p',name:'Provider'}]}})});await h.flush();const manual=h.find('button','人工评审');assert.ok(manual.props.disabled);assert.ok(h.text().includes('请重启 DSH Web 宿主'));manual.props.onClick();await h.flush();assert.equal(h.find('button','运行所选题目'),undefined);assert.ok(!h.find('button','运行 8 题').props.disabled);assert.equal(h.calls.filter(x=>x.action==='start').length,0);h.close();
+ }
 });

@@ -6,6 +6,12 @@
 
 题库测量四类行为：多步推理、指令遵循、结构化提取、代码理解。它是小规模回归测试，不是模型身份证明。若上游变更路由，或其他插件重写出站请求，结果反映整个调用渠道，不一定是模型本身发生变化。
 
+## 人工验证
+
+在检测目标中切换到「人工评审」，从七道题中选择一项或多项。每个成功回答独立保存人工结论与备注。牛奶题有数值辅助提示；知识题按作答日期核查；创作题查看原回答，不在宿主执行模型输出的代码。限流或截断按未完成处理。人工评审与八题自动体检分开，不会改变已有基线。
+
+七道题的题面引自 [dsh-intelligence-check](https://github.com/Lanjunyee/dsh-intelligence-check/blob/549c608e33f2f628ec006755e217d70b015e5c2b/internal/check/prompts.go)，保留上游原文与字符间距，MIT 许可随包附于 [UPSTREAM-LICENSE.txt](UPSTREAM-LICENSE.txt)。
+
 ## 开发
 
 在包目录执行 `npm test`。本地目录安装到 Web profile 后可刷新当前 DSH 页面；不需要 npm 构建或安装脚本。

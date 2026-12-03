@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createEngine, openStore, bindRemote } from './host.mjs';
 import { BANK } from './bank.mjs';
+import { MANUAL_BANK, gradeMilk } from './manual-bank.mjs';
 
 const config={provider:'demo',model:'test'};
 function fixture(t, options={}) {
   const dir=mkdtempSync(join(tmpdir(),'model-checkup-test-')); const calls=[]; let answer=(q)=>q.expected;
   const llm={listProviders:()=>[{id:'demo',name:'Demo'}],listModels:async()=>[{id:'test',name:'Test'}],resolveModelInfo:async()=>({reasoning:{efforts:[{id:'low',name:'Low'}],defaultEffort:'low'}}),resolveCallConfig:async c=>({reasoningEffort:'low',...c}),prepareCall: async c=>({config:c,async *stream(o){
-    calls.push(o);const q=BANK.find(x=>x.prompt===o.messages[0].content[0].text);const result=await answer(q,o,calls.length);
+    calls.push(o);const q=[...BANK,...MANUAL_BANK].find(x=>x.prompt===o.messages[0].content[0].text);const result=await answer(q,o,calls.length);
     yield {type:'reasoning-delta',text:'hidden'};
     if(typeof result==='string'){yield {type:'text-delta',index:0,text:result};yield {type:'block-end',index:0,block:{type:'text',text:result}};yield {type:'usage',usage:{inputTokens:4,outputTokens:2}};yield {type:'finish',reason:{kind:'stop'}};}
     else for(const chunk of result)yield chunk;
@@ -70,11 +71,38 @@ test('重放历史题面；评分版本变化不产生退步判断',async t=>{
 test('RPC 所有操作都检查调用者身份，非所有者不会触达业务层',async()=>{
   let calls=0;const ctx={};class Service{constructor(context,namespace){this.ctx=context;assert.equal(namespace,'modelCheckup');}}class Err extends Error{constructor(code,message){super(message);this.code=code;}}
   const remote=bindRemote(ctx,{invoke:async b=>{calls++;return b;}},{Remote:()=>{},RemoteError:Err,TypertRemoteService:Service});
-  for(const kind of [undefined,'guest']){ctx.invocation={peer:{principal:{kind}}};for(const action of ['catalog','state','start','cancel','baseline'])await assert.rejects(remote.invoke({action}),{code:'remote-access/denied'});}
+  for(const kind of [undefined,'guest']){ctx.invocation={peer:{principal:{kind}}};for(const action of ['catalog','state','start','cancel','baseline','review'])await assert.rejects(remote.invoke({action}),{code:'remote-access/denied'});}
   assert.equal(calls,0);ctx.invocation.peer.principal.kind='owner';assert.deepEqual(await remote.invoke({action:'state'}),{action:'state'});
 });
 test('崩溃恢复仅标记中断，活跃所有者持锁防止第二宿主接管',async t=>{
   const f=fixture(t); assert.throws(()=>openStore(f.dir),/lock/i);await f.engine.close();
   const db=openStore(f.dir);db.save({id:'crashed',status:'running',attempts:[]});db.close();
   const recovered=createEngine({store:openStore(f.dir),llm:f.llm});try{const state=await recovered.invoke({action:'state'});assert.equal(state.runs[0].status,'interrupted');assert.equal(f.calls.length,0);}finally{await recovered.close();}
+});
+
+test('七题人工模式独立运行，牛奶提示不判分，手动评语持久化且不改变自动基线',async t=>{
+  const f=fixture(t), baseline=await f.go('start',{config});await f.engine.invoke({action:'baseline',runId:baseline.id});
+  f.setAnswer(q=>q.id==='milk'?'48 inches':'原始回答');
+  const r=await f.go('start',{config,mode:'manual'});
+  assert.equal(r.mode,'manual');assert.equal(r.baselineId,null);assert.equal(r.comparable,false);assert.deepEqual(r.comparison,[]);
+  assert.deepEqual(r.questions.map(q=>q.id),['milk','repeat','japan','person','html','svg','map']);
+  assert.deepEqual(f.calls.slice(8).map(c=>c.messages[0].content[0].text),r.questions.map(q=>q.prompt));
+  assert.ok(r.attempts.every(a=>a.status==='review'));assert.equal(r.attempts[0].autoHint,gradeMilk('48 inches'));assert.ok(r.attempts.slice(1).every(a=>!('autoHint' in a)));
+  const review={action:'review',runId:r.id,questionId:'milk',verdict:'fail',note:'供人工核查'};
+  const before=await f.engine.invoke({action:'state'});assert.deepEqual(await f.engine.invoke(review),{runId:r.id});
+  const delta=await f.engine.invoke({action:'state',revision:before.revision});const a=delta.runs[0].attempts[0];
+  assert.equal(delta.runs.length,1);assert.equal(delta.baselineId,baseline.id);assert.equal(a.status,'review');assert.equal(a.review.verdict,'fail');assert.equal(a.review.note,review.note);assert.ok(Number.isSafeInteger(a.review.updatedAt));
+  await f.engine.invoke({...review,verdict:'pending',note:''});await f.engine.invoke({...review,verdict:'pass',note:'已复核'});
+  await assert.rejects(f.engine.invoke({...review,runId:baseline.id,questionId:'money'}),/人工模式/);
+  await assert.rejects(f.engine.invoke({...review,questionId:'unknown'}),/人工模式/);
+  await assert.rejects(f.engine.invoke({...review,verdict:'other'}),/结论/);await assert.rejects(f.engine.invoke({...review,note:33}),/备注/);await assert.rejects(f.engine.invoke({...review,note:'a'.repeat(4097)}),/备注/);
+  for(const action of ['baseline','retest','retry','confirm'])await assert.rejects(f.go(action,{runId:r.id,questionIds:['milk']}));
+  await f.engine.close();const restored=openStore(f.dir);try{const s=restored.load();assert.equal(s.baselineId,baseline.id);const answer=s.runs[0].attempts[0];assert.equal(answer.text,'48 inches');assert.equal(answer.review.verdict,'pass');assert.equal(answer.review.note,'已复核');assert.equal(answer.status,'review');}finally{restored.close();}
+});
+test('人工模式指定单题、拒绝无效选择与未完成的评审，允许独立重跑',async t=>{
+  const f=fixture(t),request={config,mode:'manual'};
+  for(const ids of [[],null,['bogus'],['milk','milk'],['map','bad']])await assert.rejects(f.go('start',{...request,questionIds:ids}));assert.equal(f.calls.length,0);
+  const payload={...request,questionIds:['map']};f.setAnswer(()=>[{type:'text-delta',index:0,text:'partial'},{type:'finish',reason:{kind:'max-tokens'}}]);
+  const failed=await f.go('start',payload);assert.equal(failed.attempts[0].status,'unavailable');await assert.rejects(f.engine.invoke({action:'review',runId:failed.id,questionId:'map',verdict:'pass',note:''}),/已完成/);
+  f.setAnswer(()=> '另一次回答');const second=await f.go('start',payload);assert.deepEqual(second.questions.map(q=>q.id),['map']);assert.notEqual(second.id,failed.id);assert.equal(second.attempts[0].status,'review');assert.equal(f.calls.length,2);assert.equal(failed.attempts[0].text,'partial');
 });

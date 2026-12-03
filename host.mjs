@@ -3,12 +3,13 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { BANK, grade } from './bank.mjs';
+import { MANUAL_BANK, gradeMilk } from './manual-bank.mjs';
 
 export const inject = ['llm', 'typertGateway', 'profileContext'];
 class InputError extends Error {}
 const check = (v, message) => { if (!v) throw new InputError(message); };
 const copy = structuredClone;
-const full = run => run?.kind === 'start' || run?.kind === 'retest';
+const full = run => run?.mode !== 'manual' && (run?.kind === 'start' || run?.kind === 'retest');
 const valid = a => a?.status === 'pass' || a?.status === 'fail';
 const qfirst = (run, id) => run?.attempts.find(a => a.questionId === id);
 const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -26,6 +27,7 @@ function configOf(input) {
 const scoreVersion = q => `${q.id}@${q.version}`;
 const reasons = { interrupted:'宿主已中断', cancelled:'已取消', timeout:'请求超时', 'max-tokens':'输出被截断', error:'模型请求失败', limited:'渠道限流', empty:'无有效正文', missing:'响应缺少结束标记', unavailable:'评分器版本不可用', oversized:'输出超过存储上限', 'tool-calls':'模型返回了工具调用', aborted:'上游已取消' };
 function updateComparison(run, base, source) {
+  if(run.mode==='manual')return;
   run.comparison = run.questions.map(({id}) => {
     const first = qfirst(run.kind === 'confirm' ? source : run, id), old = qfirst(base,id);
     const votes = run.kind === 'confirm' ? [first, ...run.attempts.filter(a => a.questionId === id)] : [];
@@ -82,6 +84,7 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
     if(signal.aborted) finish='cancelled'; else if(deadline.aborted) finish='timeout';
     const text=[...blocks.entries()].sort((a,b)=>a[0]-b[0]).map(x=>x[1]).join('');
     if(finish==='stop'&&!text.trim())finish='empty';
+    if(run.mode==='manual' && finish==='stop') return {questionId:q.id,status:'review',reason:'需人工评审',text,finish,usage,actualConfig,durationMs:Date.now()-since,...(q.id==='milk'?{autoHint:gradeMilk(text)}:{})};
     const current=bank.find(x=>x.id===q.id);
     if(finish==='stop' && (!current || scoreVersion(current)!==scoreVersion(q)))finish='unavailable';
     const g=finish==='stop'?judge(q.id,text):null;
@@ -108,17 +111,22 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
       const replay=b.action!=='start', source=replay?find(b.runId):null;
       if(replay)check(source && source.status!=='running','找不到已结束的来源运行');
       if(b.action==='retest')check(full(source)&&source.questions.every(q=>valid(qfirst(source,q.id))),'基线必须是完整有效的运行');
-      const base=b.action==='retest'?source:find(replay?source.baselineId:state.baselineId);
+      const manual=!replay && b.mode==='manual';
+      const base=manual?null:b.action==='retest'?source:find(replay?source.baselineId:state.baselineId);
       const requested=configOf(replay?source.requested:b.config);
       check(llm.listProviders().some(x=>x.id===requested.provider),'渠道不在当前模型目录');
       check((await llm.listModels(requested.provider)).some(x=>x.id===requested.model),'模型不在当前渠道目录');
       const config=configOf(await llm.resolveCallConfig(replay?source.config:requested,lifetime.signal));
-      let questions=copy(replay?source.questions:bank);
-      if(b.action==='confirm'||b.action==='retry') {
-        check(full(source),'请选择首测或复测记录');
+      const selectedBank=manual?MANUAL_BANK:bank;
+      let questions=copy(replay?source.questions:selectedBank);
+      const subsetReplay=b.action==='confirm'||b.action==='retry';
+      if(subsetReplay || (manual && b.questionIds!==undefined)) {
+        if(subsetReplay)check(full(source),'请选择自动体检的首测或复测记录');
         check(Array.isArray(b.questionIds)&&b.questionIds.length>0&&b.questionIds.length<=questions.length,'请选择有效题目');
         const ids=new Set(b.questionIds); questions=questions.filter(q=>ids.has(q.id));
         check(questions.length===b.questionIds.length,'题号重复或不存在');
+      }
+      if(subsetReplay) {
         for(const q of questions) {
           if(b.action==='retry')check(!valid(qfirst(source,q.id)),'只能重试未完成题');
           else {
@@ -128,9 +136,9 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
         }
       }
       const snapshot=replay?source.questions:questions;
-      const fingerprint=hash([requested,config,'',snapshot.map(q=>[q.id,q.prompt,q.expected,q.version]),snapshot.map(q=>scoreVersion(bank.find(x=>x.id===q.id)??{id:q.id,version:null}))]);
+      const fingerprint=hash([requested,config,'',snapshot.map(q=>[q.id,q.prompt,q.expected,q.version]),snapshot.map(q=>scoreVersion(selectedBank.find(x=>x.id===q.id)??{id:q.id,version:null}))]);
       check(!closed,'宿主已停止');
-      const run={id:randomUUID(),requestId:b.requestId,kind:b.action,status:'running',sourceId:source?.id??null,baselineId:base?.id??null,comparable:!!base&&!base.configDrift&&base.fingerprint===fingerprint,fingerprint,comparison:[],config,requested,system:'',questions,attempts:[],startedAt:Date.now(),endedAt:null};
+      const run={id:randomUUID(),requestId:b.requestId,kind:b.action,...(manual?{mode:'manual'}:{}),status:'running',sourceId:source?.id??null,baselineId:base?.id??null,comparable:!!base&&!base.configDrift&&base.fingerprint===fingerprint,fingerprint,comparison:[],config,requested,system:'',questions,attempts:[],startedAt:Date.now(),endedAt:null};
       updateComparison(run,base,source);save(run);state.runs.unshift(run);
       const job=active={run,ctrl:new AbortController()};job.done=execute(job);return {runId:run.id};
     } finally {starting=false;}
@@ -138,7 +146,7 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
   async function invoke(b) {
     check(!closed,'宿主已停止');check(b&&typeof b==='object'&&!Array.isArray(b),'请求无效');
     if(b.action==='state')return snapshot(b.revision);
-    if(b.action==='catalog')return {providers:llm.listProviders().map(({id,name})=>({id,name}))};
+    if(b.action==='catalog')return {manualReview:1,providers:llm.listProviders().map(({id,name})=>({id,name}))};
     if(b.action==='models'||b.action==='efforts') {
       check(typeof b.provider==='string'&&llm.listProviders().some(p=>p.id===b.provider),'渠道不存在');
       const models=await llm.listModels(b.provider);
@@ -148,6 +156,13 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
     }
     if(b.action==='cancel'){check(active?.run.id===b.runId && active,'此运行不在进行中');active.ctrl.abort();return {runId:b.runId};}
     check(!storeFault,'存储写入失败，已暂停创建检测');
+    if(b.action==='review') {
+      const r=find(b.runId), a=qfirst(r,b.questionId);
+      check(r?.mode==='manual' && a?.status==='review','只能评审人工模式中已完成的回答');
+      check(['pass','fail','pending'].includes(b.verdict),'无效评审结论');
+      check(typeof b.note==='string' && b.note.length<=4096,'评审备注须为不超过 4096 字符的文本');
+      a.review={verdict:b.verdict,note:b.note,updatedAt:Date.now()};save(r);return {runId:r.id};
+    }
     if(b.action==='baseline') {
       const r=find(b.runId);check(full(r)&&r.status==='completed'&&r.questions.every(q=>valid(qfirst(r,q.id))),'只有全部题获得有效回答才可设为基线');
       if(state.baselineId!==r.id){store.baseline(r.id);state.baselineId=r.id;revision++;}return {runId:r.id};
