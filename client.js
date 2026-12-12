@@ -11,6 +11,9 @@ window.__ModuleLoader__.load({
       planned:['计划调用','Planned calls'], valid:['有效回答','Valid answers'], pass:['通过','Passed'], fail:['答错','Incorrect'], unavailable:['未完成','Incomplete'], pending:['待执行','Pending'], calls:['次调用','calls'], source:['来源记录','Source run'], params:['检测条件','Conditions'], reason:['判定依据','Verdict reason'], finish:['结束原因','Finish reason'], raw:['本轮原回答','Observed answer'], original:['首轮回答','Original answer'], expected:['预期','Expected'], prompt:['题目原文','Prompt'], noText:['（无正文）','(no answer text)'], unknown:['未知','Unknown'], duration:['耗时','Duration'], input:['输入','In'], output:['输出','Out'], stable:['未变化','Unchanged'], regressed:['从通过变为答错','New failure'], improved:['从答错变为通过','Improved'], persistent:['该题疑似持续退步','Repeated regression on this question'], choose:['选择','Select'], confirm:['独立确认','Confirm independently'], retry:['补测未完成题','Retry incomplete'], confirmTip:['每道选中的回退题追加两次确认；每道未完成题可补测一次。原记录保留。','Two extra calls per selected regression; one per selected incomplete question. Originals are preserved.'], waiting:['等待宿主响应…','Waiting for host…'], selectedBase:['当前基线','Current baseline'], baseRule:['所有题都获得有效回答后，才可设为基线。','A baseline requires a valid answer for every question.'], processing:['正在检测','Testing'], hostTask:['关闭页面不会取消任务。','Leaving this page does not cancel the run.'], testAgain:['刷新状态','Refresh status'], attempt:['尝试','Attempt'], requestFailed:['请求失败','Request failed'], latest:['最近一次','Latest run'], done:['已完成调用','Finished calls'], precheck:['请选择渠道和模型。','Select a provider and model.'], incompleteConfirm:['确认次数不足，不作持续退步判断。','Insufficient valid observations for a persistent regression verdict.'], notPersistent:['未达到持续退步判定条件。','Does not meet the repeated regression criterion.'],
     };
     Object.assign(words,{
+      previousPage:['上一页','Previous'],nextPage:['下一页','Next'],page:['页码','Page'],totalRuns:['记录数','Runs'],exporting:['正在导出…','Exporting…'],
+      requested:['请求参数','Requested'],config:['解析参数','Resolved'],systemPrompt:['系统提示不同','System prompts differ'],questionBank:['题面、预期答案或题库版本不同','Prompts, expected answers or bank versions differ'],scoring:['评分器版本不同','Scorer versions differ'],baselineDrift:['基线运行时的实际参数与解析参数不符','Baseline call configuration drifted'],actualDrift:['本次运行时的实际参数与解析参数不符','Current call configuration drifted'],fingerprintMismatch:['条件指纹不同，旧记录无法定位具体差异','Different fingerprints; exact differences unavailable'],
+      diffTitle:['条件差异（基线 → 本次）','Condition differences (baseline → current)'],
       oldHost:['请重启 DSH Web 宿主以启用人工评审。','Restart the DSH Web host to enable manual review.'],autoMode:['自动体检','Automatic checkup'],manualMode:['人工评审','Manual review'],manualBank:['人工题库','Manual question bank'],manualReport:['人工评审报告','Manual review report'],manualStart:['运行所选题目','Run selected questions'],manualHint:['逐题请求，保留原回答。SVG 可直接看图，HTML 动画点击后播放。','Original answers are preserved. SVGs display inline; HTML animations play on click.'],needOne:['请至少选择一道题。','Choose at least one question.'],criteria:['评审说明','Review criteria'],hint:['自动提示（非人工结论）','Automatic hint (not a review verdict)'],reviewNote:['评审备注','Review note'],verdict:['人工结论','Review verdict'],pendingReview:['待评审','Pending review'],approved:['确认通过','Approved'],rejected:['标记问题','Issue found'],saveReview:['保存评审','Save review'],savedReview:['评审已保存','Review saved'],
       milk:['牛奶推理','Milk reasoning'],repeat:['逐字复述','Verbatim recall'],japan:['日本首相','Japanese prime minister'],person:['人物知识','Person identification'],html:['HTML 动画','HTML animation'],svg:['SVG 创作','SVG illustration'],map:['世界海陆地图','World land–water map'],
     });
@@ -27,7 +30,7 @@ window.__ModuleLoader__.load({
     const baseEligible = r=>fullRun(r)&&r.status==='completed'&&r.questions.every(q=>attempts(r,q.id).some(valid));
     const qs = (r,data)=>r.questions.map(q=>{
       const as=attempts(r,q.id), comp=r.comparison?.find(c=>c.questionId===q.id);
-      const confirmed=data.runs.some(x=>x.kind==='confirm'&&x.sourceId===r.id&&x.status!=='running'&&x.comparable&&attempts(x,q.id).filter(valid).length===2);
+      const confirmed=data.confirmedIds?.includes(q.id) || data.runs.some(x=>x.kind==='confirm'&&x.sourceId===r.id&&x.status!=='running'&&x.comparable&&attempts(x,q.id).filter(valid).length===2);
       const change=r.comparable && comp ? comp.change : null;
       return {q,as,comp,change,canConfirm:r.status!=='running'&&fullRun(r)&&change==='regressed'&&!confirmed,
         canRetry:r.status!=='running'&&fullRun(r)&&!as.some(valid)};
@@ -43,16 +46,33 @@ window.__ModuleLoader__.load({
         return()=>{live=false;ctrl.abort();};},[call,key,cycle,enabled]);
       return {...(enabled&&result?.key===key&&result.cycle===cycle?result:{}),reload:()=>refresh(x=>x+1)};
     }
-    function useSnapshot(call){
+    function useSnapshot(call,page){
       const [data,set]=useState(null),[error,err]=useState(''),[cycle,change]=useState(0);
       const cached=useRef(null);
       useEffect(()=>{let live=true,timer;const ctrl=new AbortController();async function poll(){let delay=5000;try{
-        const prev=cached.current, val=await call({action:'state',...(prev?.revision!=null?{revision:prev.revision}:{})},ctrl.signal);
+        const prev=cached.current, val=await call({action:'state',page,...(prev?.revision!=null?{revision:prev.revision}:{})},ctrl.signal);
         if(!live)return;
         if(!val.unchanged){let next=val;if(val.changes){const byId=new Map((prev?.runs??[]).map(r=>[r.id,r]));for(const r of val.runs)byId.set(r.id,r);next={revision:val.revision,activeId:val.activeId,baselineId:val.baselineId,runs:[...byId.values()].sort((a,b)=>b.startedAt-a.startedAt)};}cached.current=next;set(next);}
         err('');delay=cached.current?.activeId?1000:12000;
-      }catch(e){if(live)err(message(e));}if(live)timer=setTimeout(poll,delay);}void poll();return()=>{live=false;ctrl.abort();clearTimeout(timer);};},[call,cycle]);
+      }catch(e){if(live)err(message(e));}if(live)timer=setTimeout(poll,delay);}void poll();return()=>{live=false;ctrl.abort();clearTimeout(timer);};},[call,page,cycle]);
       return {data,error,reload:()=>change(n=>n+1)};
+    }
+    function useReport(call,id,revision){
+      const [result,set]=useState(null),[retry,bump]=useState(0);
+      useEffect(()=>{
+        if(!id)return;
+        const ctrl=new AbortController();
+        call({action:'detail',runId:id},ctrl.signal).then(value=>{
+          if(!ctrl.signal.aborted)set({id,value});
+        },e=>{if(!ctrl.signal.aborted)set({id,error:message(e)});});
+        return ()=>ctrl.abort();
+      },[call,id,revision,retry]);
+      return {...(id&&result?.id===id?result:{}),reload:()=>bump(n=>n+1)};
+    }
+    function Differences({items,t}){
+      const keys={reasoningEffort:'effort',temperature:'temp',maxTokens:'tokens'};
+      return items?.length?h('div',null,h('strong',null,t('diffTitle')),h('ul',null,...items.map(({group,field,before,after})=>
+        h('li',{key:group+field},t(group),field?` · ${t(keys[field]??field)}: ${before??t('defaults')} → ${after??t('defaults')}`:'')))):null;
     }
     function Fields({call,t,start,disabled}){
       const [p,setP]=useState(''),[m,setM]=useState(''),[e,setE]=useState(''),[temp,setTemp]=useState(''),[tokens,setTokens]=useState('');
@@ -93,16 +113,16 @@ window.__ModuleLoader__.load({
       return h('article',null,h('h3',null,q.title||t(q.id)),h('details',null,h('summary',null,t('prompt')),h('pre',null,q.prompt)),h('div',null,h('strong',null,t('criteria')),h('pre',null,q.expected)),a?.status==='review'&&['html','svg','map'].includes(q.id)?h(Artwork,{id:q.id,text:a.text,t}):h('div',null,h('strong',null,t('raw')),h('pre',null,a?.text||t('noText'))),
         a?.autoHint&&h('p',null,t('hint'),': ',a.autoHint),a?.status==='review'?h('div',null,badge(t(verdictKey[saved.verdict]||'pendingReview')),h('label',null,t('verdict'),h('select',{disabled:locked,value:verdict,onChange:ev=>change({verdict:ev.target.value})},...Object.entries(verdictKey).map(([v,k])=>h('option',{key:v,value:v},t(k))))),h('label',null,t('reviewNote'),h('textarea',{rows:3,value:note,disabled:locked,onChange:ev=>change({note:ev.target.value})})),btn(t('saveReview'),async()=>{setFeedback('');if(await mutate({action:'review',runId:r.id,questionId:q.id,verdict,note})){setFeedback(t('savedReview'));}},locked),h('small',{role:'status'},feedback)):h('p',null,t(!a&&r.status==='running'?'pending':'unavailable'),a?.reason?' · '+a.reason:''));
     }
-    function ManualReport({r,data,t,mutate,locked}){
-      return h(React.Fragment,null,h('section',null,h('h2',null,t('manualReport'),' · ',r.config.model),h('small',null,r.config.provider,' · ',new Date(r.startedAt).toLocaleString(),' · ',t(r.status)),h('p',null,t('manualHint')),btn(t('exportRun'),()=>download('model-checkup-'+r.id+'.json',exportReport(r,data)))),...r.questions.map(q=>h(ManualQuestion,{key:q.id,r,q,t,mutate,locked})));
+    function ManualReport({r,t,mutate,locked,exportData,exporting}){
+      return h(React.Fragment,null,h('section',null,h('h2',null,t('manualReport'),' · ',r.config.model),h('small',null,r.config.provider,' · ',new Date(r.startedAt).toLocaleString(),' · ',t(r.status)),h('p',null,t('manualHint')),btn(t('exportRun'),()=>exportData(r),exporting)),...r.questions.map(q=>h(ManualQuestion,{key:q.id,r,q,t,mutate,locked})));
     }
-    function Report({r,data,t,mutate,locked,view}){
+    function Report({r,data,t,mutate,locked,view,exportData,exporting}){
       const [selected,pick]=useState([]);const rows=qs(r,data),base=data.runs.find(x=>x.id===r.baselineId),source=data.runs.find(x=>x.id===r.sourceId);
       const selectIds=field=>rows.filter(x=>x[field]&&selected.includes(x.q.id)).map(x=>x.q.id),confirm=selectIds('canConfirm'),retry=selectIds('canRetry');
       const n=plan(r),passed=r.attempts.filter(x=>x.status==='pass').length,answered=r.attempts.filter(valid).length;
       const metrics=[['planned',n],['valid',answered],['pass',passed],['fail',answered-passed],[r.status==='running'?'pending':'unavailable',r.status==='running'?n-r.attempts.length:n-answered]];if(r.status==='running')metrics.push(['unavailable',r.attempts.filter(a=>!valid(a)).length]);
-      return h(React.Fragment,null,h('section',null,h('h2',null,r.config.model,' · ',t(r.kind+'Kind')),h('small',null,r.config.provider,' · ',new Date(r.startedAt).toLocaleString(),' · ',t(r.status)),h('dl',null,...metrics.map(([k,v])=>h('div',{key:k},h('dt',null,t(k)),h('dd',null,v)))),h('p',null,!base?t('notBase'):t(r.comparable?'same':'different')),
-        h('div',{className:'row'},btn(t('exportRun'),()=>download('model-checkup-'+r.id+'.json',exportReport(r,data))),base&&btn(t('base'),()=>view(base.id)),source&&btn(t('source'),()=>view(source.id)),fullRun(r)&&btn(t(data.baselineId===r.id?'selectedBase':'baseline'),()=>mutate({action:'baseline',runId:r.id}),locked||data.baselineId===r.id||!baseEligible(r),{title:t('baseRule')})),
+      return h(React.Fragment,null,h('section',null,h('h2',null,r.config.model,' · ',t(r.kind+'Kind')),h('small',null,r.config.provider,' · ',new Date(r.startedAt).toLocaleString(),' · ',t(r.status)),h('dl',null,...metrics.map(([k,v])=>h('div',{key:k},h('dt',null,t(k)),h('dd',null,v)))),h('p',null,!base?t('notBase'):t(r.comparable?'same':'different')),h(Differences,{items:data.differences,t}),
+        h('div',{className:'row'},btn(t('exportRun'),()=>exportData(r),exporting),base&&btn(t('base'),()=>view(base.id)),source&&btn(t('source'),()=>view(source.id)),fullRun(r)&&btn(t(data.baselineId===r.id?'selectedBase':'baseline'),()=>mutate({action:'baseline',runId:r.id}),locked||data.baselineId===r.id||!baseEligible(r),{title:t('baseRule')})),
         h('details',null,h('summary',null,t('params')),h('pre',null,JSON.stringify({requested:r.requested,resolved:r.config},null,2)))),
         rows.some(x=>x.canConfirm||x.canRetry)&&h('section',null,h('p',null,t('confirmTip')),h('div',{className:'row'},btn(`${t('confirm')} · ${confirm.length*2} ${t('calls')}`,()=>mutate({action:'confirm',runId:r.id,questionIds:confirm}),locked||!confirm.length),btn(`${t('retry')} · ${retry.length} ${t('calls')}`,()=>mutate({action:'retry',runId:r.id,questionIds:retry}),locked||!retry.length))),
         ...rows.map(({q,as,change,comp,canConfirm,canRetry})=>h('article',{key:q.id},h('div',{className:'row'},h('h3',null,q.id),badge(q.category),change&&badge(t(change)),!as.length&&badge(t(r.status==='running'?'pending':'unavailable')),(canConfirm||canRetry)&&h('label',{className:'pick'},h('input',{type:'checkbox',checked:selected.includes(q.id),disabled:locked,onChange:ev=>pick(prev=>ev.target.checked?[...new Set([...prev,q.id])]:prev.filter(x=>x!==q.id))}),t('choose'),' ',q.id)),
@@ -111,19 +131,46 @@ window.__ModuleLoader__.load({
           h('div',{className:'grid'},base&&h(Attempt,{t,a:attempts(base,q.id)[0],label:t('base')}),r.kind==='confirm'&&source&&h(Attempt,{t,a:attempts(source,q.id)[0],label:t('original')}),...as.map((a,i)=>h(Attempt,{key:i,t,a,label:as.length>1?`${t('attempt')} ${i+1}`:t('raw')}))))));
     }
     function Page({call,t}){
-      const {data,error,reload}=useSnapshot(call),[tab,setTab]=useState('check'),[id,setId]=useState(null),[pending,setPending]=useState(false),[notice,setNotice]=useState('');const gate=useRef(false),intent=useRef(null),alive=useRef(true);
+      const [page,setPage]=useState(0),[exporting,setExporting]=useState(false),{data,error,reload}=useSnapshot(call,page),[tab,setTab]=useState('check'),[id,setId]=useState(null),[pending,setPending]=useState(false),[notice,setNotice]=useState('');const gate=useRef(false),intent=useRef(null),alive=useRef(true);
       useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
       const view=id=>{setId(id);setTab('report');};
       async function mutate(body){if(gate.current)return;gate.current=true;setPending(true);setNotice('');const key=JSON.stringify(body);if(!intent.current||intent.current.key!==key)intent.current={key,id:requestId()};try{const res=await call(body.action==='review'?body:{...body,requestId:intent.current.id});intent.current=null;if(!alive.current)return;reload();if(!['cancel','review'].includes(body.action)&&res?.runId)view(res.runId);return true;}catch(e){if(alive.current){setNotice(message(e));reload();}}finally{gate.current=false;if(alive.current)setPending(false);}}
-      const runs=data?.runs??[],r=runs.find(x=>x.id===id)??(id?null:runs[0]),active=runs.find(x=>x.id===data?.activeId),base=runs.find(x=>x.id===data?.baselineId),locked=!data||!!error||pending||!!data.activeId;
+      const paged=data?.page!==undefined,runs=data?.runs??[],latest=paged?data.latest:runs[0];
+      const reportId=id??latest?.id, detail=useReport(call,paged&&tab==='report'?reportId:null,data?.revision);
+      const reportData=paged?{...detail.value,baselineId:data.baselineId}:data;
+      const r=reportData?.runs?.find(x=>x.id===reportId),active=paged?data.active:runs.find(x=>x.id===data?.activeId),base=paged?data.baseline:runs.find(x=>x.id===data?.baselineId),locked=!data||!!error||pending||!!data.activeId;
+      async function exportData(selected){
+        if(exporting)return;
+        setExporting(true);setNotice('');
+        try {
+          let payload;
+          if(!paged)payload=selected?exportReport(selected,data):{schema:1,baselineId:data.baselineId,runs};
+          else {
+            // Freeze membership before reading one record per RPC. Never export just the visible page.
+            const index=selected?{ids:[selected.id]}:await call({action:'exportIndex'});
+            const ids=new Set(index.ids),records=[];
+            for(const runId of ids){
+              if(!alive.current)return;
+              const {run}=await call({action:'detail',runId,single:true});records.push(run);
+              if(selected)for(const ref of [run.sourceId,run.baselineId])if(ref)ids.add(ref);
+            }
+            payload={schema:1,...(selected?{runId:selected.id}:{baselineId:index.baselineId}),runs:records};
+          }
+          if(alive.current)download(selected?'model-checkup-'+selected.id+'.json':'model-checkup-history.json',payload);
+        }catch(e){if(alive.current)setNotice(message(e));}finally{if(alive.current)setExporting(false);}
+      }
       return h('main',{className:'dsh-mc'},h('style',null,styles),h('div',null,h('header',null,h('h1',null,t('title')),h('p',null,t('subtitle'))),h('nav',{'aria-label':t('title')},...['check','report','history'].map(k=>btn(t(k),()=>setTab(k),false,{key:k,'aria-pressed':tab===k}))),
-        (error||notice)&&h('div',{role:'alert'},notice||error,' ',btn(t('testAgain'),reload)),pending&&h('small',{role:'status'},t('waiting')),
+        (error||notice)&&h('div',{role:'alert'},notice||error,' ',btn(t('testAgain'),reload)),pending&&h('small',{role:'status'},t('waiting')),exporting&&h('small',{role:'status'},t('exporting')),
         active&&h('section',null,h('h2',null,t('active'),' · ',active.config.model),h('div',{role:'status'},t('done'),' ',active.attempts.length,' / ',plan(active),' · ',t('processing'),' ',active.questions[Math.floor(active.attempts.length/(active.kind==='confirm'?2:1))]?.id??'—'),h('progress',{'aria-label':t('done'),value:active.attempts.length,max:plan(active)}),h('small',null,t('hostTask')),h('div',{className:'row'},btn(t('view'),()=>view(active.id)),btn(t('cancel'),()=>mutate({action:'cancel',runId:active.id}),pending))),
         tab==='check'&&h(Fields,{call,t,disabled:locked,start:(config,options)=>mutate({action:'start',config,...options})}),
         tab==='check'&&base&&h('section',null,h('h2',null,t('selectedBase')),h('p',null,base.config.provider,' · ',base.config.model,' · ',new Date(base.startedAt).toLocaleString()),h('div',{className:'row'},btn(`${t('retest')} · ${base.questions.length} ${t('calls')}`,()=>mutate({action:'retest',runId:base.id}),locked),btn(t('view'),()=>view(base.id)))),
-        tab==='check'&&runs[0]&&h('div',null,btn(t('latest')+' · '+runs[0].config.model,()=>view(runs[0].id))),
-        tab==='report'&&(r?h(r.mode==='manual'?ManualReport:Report,{key:r.id,r,data,t,mutate,locked,view}):h('p',{role:'status'},t(data&&!id?'none':'loading'))),
-        tab==='history'&&h('section',null,h('div',{className:'row'},h('h2',null,t('history')),btn(t('export'),()=>download('model-checkup-history.json',{schema:1,baselineId:data.baselineId,runs}),!runs.length),btn(t('testAgain'),reload)),!runs.length&&h('p',null,t(data?'none':'loading')),...runs.map(item=>h('article',{className:'entry',key:item.id},h('strong',null,item.config.provider,' · ',item.config.model),h('small',null,new Date(item.startedAt).toLocaleString(),' · ',t(item.mode==='manual'?'manualMode':item.kind+'Kind'),' · ',t(item.status)),h('div',{className:'row'},item.id===data.baselineId&&badge(t('selectedBase')),btn(t('view'),()=>view(item.id))))))));
+        tab==='check'&&latest&&h('div',null,btn(t('latest')+' · '+latest.config.model,()=>view(latest.id))),
+        tab==='report'&&(detail.error?h('p',{role:'alert'},detail.error,' ',btn(t('reload'),detail.reload)):r?h(r.mode==='manual'?ManualReport:Report,{key:r.id,r,data:reportData,t,mutate,locked,view,exportData,exporting}):h('p',{role:'status'},t(data&&!reportId?'none':'loading'))),
+        tab==='history'&&h('section',null,h('div',{className:'row'},h('h2',null,t('history')),btn(t('export'),()=>exportData(),!runs.length||exporting),btn(t('testAgain'),reload)),
+          paged&&data.pages>1&&h('div',{className:'row'},btn(t('previousPage'),()=>setPage(data.page-1),data.page===0||page!==data.page),
+            h('small',{role:'status'},page===data.page?`${t('page')} ${page+1} / ${data.pages} · ${t('totalRuns')} ${data.total}`:t('loading')),
+            btn(t('nextPage'),()=>setPage(data.page+1),data.page+1>=data.pages||page!==data.page)),
+          !runs.length&&h('p',null,t(data?'none':'loading')),...runs.map(item=>h('article',{className:'entry',key:item.id},h('strong',null,item.config.provider,' · ',item.config.model),h('small',null,new Date(item.startedAt).toLocaleString(),' · ',t(item.mode==='manual'?'manualMode':item.kind+'Kind'),' · ',t(item.status)),h('div',{className:'row'},item.id===data.baselineId&&badge(t('selectedBase')),btn(t('view'),()=>view(item.id))))))));
     }
     function Icon({size=18}){return h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('rect',{x:2.5,y:4,width:19,height:16,rx:4}),h('path',{d:'M5 12h3l2-5 3 10 2-5h4'}));}
     return {inject:['slots','locale','connection'],apply(ctx){ctx.effect(()=>ctx.locale.register(ns,copy));const t=ctx.locale.bind(ns);

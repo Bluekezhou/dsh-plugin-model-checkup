@@ -36,6 +36,33 @@ function updateComparison(run, base, source) {
   });
 }
 
+// Keep only the fields needed for paging, admission and confirmation checks in memory.
+function summaryOf(r) {
+  const {id,requestId,kind,mode,status,sourceId,baselineId,comparable,config,startedAt,endedAt}=r;
+  return {id,requestId,kind,mode,status,sourceId,baselineId,comparable,config,startedAt,endedAt,
+    questions:(r.questions??[]).map(({id})=>({id})),
+    attempts:r.attempts.map(({questionId,status})=>({questionId,status}))};
+}
+const publicSummary = r => {if(!r)return null;const {requestId,...rest}=r;return rest;};
+const confirmed = (r,sourceId,id) => r.kind==='confirm' && r.sourceId===sourceId && r.status!=='running' && r.comparable && r.attempts.filter(a=>a.questionId===id&&valid(a)).length===2;
+function differences(run,base,source) {
+  if(!base || run.comparable)return [];
+  const out=[];
+  for(const group of ['requested','config'])for(const field of ['provider','model','reasoningEffort','temperature','maxTokens']) {
+    const before=base[group]?.[field]??null,after=run[group]?.[field]??null;
+    if(before!==after)out.push({group,field,before,after});
+  }
+  if(base.system!==run.system)out.push({group:'systemPrompt'});
+  // A subset retry/confirmation is fingerprinted against its full source, not the subset.
+  const questions=full(run)?run.questions:source?.questions;
+  const bankKey=qs=>hash(qs.map(q=>[q.id,q.prompt,q.expected,q.version]));
+  if(questions && bankKey(questions)!==bankKey(base.questions))out.push({group:'questionBank'});
+  if(run.scoring && hash(run.scoring)!==hash(base.scoring??base.questions.map(scoreVersion)))out.push({group:'scoring'});
+  if(base.configDrift)out.push({group:'baselineDrift'});
+  if(run.configDrift)out.push({group:'actualDrift'});
+  return out.length?out:[{group:'fingerprintMismatch'}];
+}
+
 // Each committed question is a complete SQLite record update. A separate SQLite
 // ownership lock is released by the OS on crash, before the next host recovers.
 export function openStore(profileDir) {
@@ -44,25 +71,66 @@ export function openStore(profileDir) {
   try {
     lease.exec('BEGIN IMMEDIATE'); db=new DatabaseSync(join(dir,'history.sqlite'));
     db.exec('PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS baseline (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);');
-    const write=db.prepare('INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
-    return {load:()=>({runs:db.prepare('SELECT data FROM runs ORDER BY rowid DESC').all().map(row=>JSON.parse(row.data)),baselineId:db.prepare('SELECT id FROM baseline').get()?.id??null}),save:r=>write.run(r.id,JSON.stringify(r)),baseline:id=>db.prepare('INSERT OR REPLACE INTO baseline VALUES (1,?)').run(id),close(){try{db.close();}finally{lease.close();}}};
+    // Keep the original table usable by older bundles. Legacy writes invalidate the side index.
+    db.exec(`CREATE TABLE IF NOT EXISTS summaries (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS invalidate_summary AFTER UPDATE ON runs BEGIN DELETE FROM summaries WHERE id=OLD.id; END;
+      CREATE TRIGGER IF NOT EXISTS remove_summary AFTER DELETE ON runs BEGIN DELETE FROM summaries WHERE id=OLD.id; END;`);
+    const write=db.prepare('INSERT INTO runs(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+    const index=db.prepare('INSERT OR REPLACE INTO summaries VALUES (?,?)');
+    const get=id=>{const row=db.prepare('SELECT data FROM runs WHERE id=?').get(id);return row && JSON.parse(row.data);};
+    const putSummary=r=>index.run(r.id,JSON.stringify(summaryOf(r)));
+    const transaction=fn=>{db.exec('BEGIN IMMEDIATE');try{fn();db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}};
+    transaction(()=>{
+      const missing=db.prepare('SELECT id FROM runs WHERE id NOT IN (SELECT id FROM summaries)').all();
+      for(const {id} of missing)putSummary(get(id));
+    });
+    return {get,load:({summaries=false}={})=>({
+      runs:db.prepare(summaries?'SELECT s.data FROM runs r JOIN summaries s ON r.id=s.id ORDER BY r.rowid DESC':'SELECT data FROM runs ORDER BY rowid DESC').all().map(row=>JSON.parse(row.data)),
+      baselineId:db.prepare('SELECT id FROM baseline').get()?.id??null}),
+      save:r=>transaction(()=>{write.run(r.id,JSON.stringify(r));putSummary(r);}),
+      baseline:id=>db.prepare('INSERT OR REPLACE INTO baseline VALUES (1,?)').run(id),close(){try{db.close();}finally{lease.close();}}};
   } catch(e) {db?.close();lease.close();throw e;}
 }
 
 export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000}) {
-  const state=store.load(); let active=null,starting=false,closed=false,storeFault=false;
+  const state=store.load({summaries:true}); let active=null,starting=false,closed=false,storeFault=false;
   const lifetime=new AbortController(), admissions=new Map();
-  const find=id=>state.runs.find(r=>r.id===id);
-  for(const run of state.runs) if(run.status==='running'){run.status='interrupted';run.endedAt=Date.now();store.save(run);}
+  const find=id=>typeof id==='string'?(active?.run.id===id?active.run:store.get(id)):undefined;
+  for(const item of state.runs) if(item.status==='running'){
+    const run=find(item.id);run.status='interrupted';run.endedAt=Date.now();store.save(run);Object.assign(item,summaryOf(run));
+  }
   const epoch=randomUUID(), changed=new Map(); let revision=0;
-  const save=run=>{try{store.save(run);}catch(e){storeFault=true;throw e;}finally{changed.set(run.id,++revision);}};
+  const save=run=>{try{store.save(run);
+    const i=state.runs.findIndex(x=>x.id===run.id), summary=summaryOf(run);
+    if(i<0)state.runs.unshift(summary);else state.runs[i]=summary;
+  }catch(e){storeFault=true;throw e;}finally{changed.set(run.id,++revision);}};
+  function pageSnapshot({page,revision:token}) {
+    check(Number.isSafeInteger(page)&&page>=0,'页码无效');
+    const size=20,total=state.runs.length,pages=Math.max(1,Math.ceil(total/size));
+    check(page<pages,'页码超出范围');
+    const version=`${epoch}:${page}:${revision}`;
+    if(token===version)return {unchanged:true};
+    const lookup=id=>publicSummary(state.runs.find(r=>r.id===id));
+    return copy({page,pages,total,revision:version,baselineId:state.baselineId,activeId:active?.run.id??null,
+      latest:publicSummary(state.runs[0]),baseline:lookup(state.baselineId),active:lookup(active?.run.id),
+      runs:state.runs.slice(page*size,(page+1)*size).map(publicSummary)});
+  }
+  function detail(id,single) {
+    const run=find(id);check(run,'找不到运行记录');
+    if(single)return {run:copy(run)};
+    const base=find(run.baselineId),source=run.sourceId===base?.id?base:find(run.sourceId);
+    const runs=[run,...new Set([base,source].filter(Boolean))];
+    const confirmedIds=full(run)?run.questions.filter(q=>state.runs.some(x=>confirmed(x,id,q.id))).map(q=>q.id):[];
+    return copy({runs,confirmedIds,differences:differences(run,base,source)});
+  }
+  // Pre-pagination clients still expect full runs and revision deltas.
   function snapshot(token) {
     const prefix=epoch+':', tail=typeof token==='string' && token.startsWith(prefix)?token.slice(prefix.length):'';
     const since=/^(0|[1-9]\d{0,15})$/.test(tail)?Number(tail):-1;
     if(since===revision)return {unchanged:true};
     const meta={baselineId:state.baselineId,activeId:active?.run.id??null,revision:prefix+revision};
-    if(since>=0 && since<revision)return {...meta,changes:true,runs:copy(state.runs.filter(r=>(changed.get(r.id)??0)>since))};
-    return {...meta,runs:copy(state.runs)};
+    if(since>=0 && since<revision)return {...meta,changes:true,runs:copy(state.runs.filter(r=>(changed.get(r.id)??0)>since).map(r=>find(r.id)))};
+    return {...meta,runs:copy(state.runs.map(r=>find(r.id)))};
   }
   async function attempt(run,q,signal) {
     const since=Date.now(), deadline=AbortSignal.timeout(timeoutMs), joined=AbortSignal.any([signal,deadline]);
@@ -96,7 +164,7 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
       for(const q of run.questions) for(let i=0;i<rounds;i++) {
         if(ctrl.signal.aborted)break;
         run.attempts.push(await attempt(run,q,ctrl.signal));
-        updateComparison(run,find(run.baselineId),find(run.sourceId)); save(run);
+        updateComparison(run,job.base,job.source); save(run);
       }
       run.status=ctrl.signal.aborted?(closed?'interrupted':'cancelled'):'completed';
     } catch {run.status='interrupted';}
@@ -131,21 +199,24 @@ export function createEngine({llm,store,bank=BANK,judge=grade,timeoutMs=120000})
           if(b.action==='retry')check(!valid(qfirst(source,q.id)),'只能重试未完成题');
           else {
             check(source.comparable && source.comparison.some(c=>c.questionId===q.id&&c.change==='regressed'),'只能确认同条件下首次退步的题');
-            check(!state.runs.some(r=>r.kind==='confirm' && r.sourceId===source.id && r.status!=='running' && r.comparable && r.attempts.filter(a=>a.questionId===q.id&&valid(a)).length===2),'该题已有确认记录');
+            check(!state.runs.some(r=>confirmed(r,source.id,q.id)),'该题已有确认记录');
           }
         }
       }
       const snapshot=replay?source.questions:questions;
-      const fingerprint=hash([requested,config,'',snapshot.map(q=>[q.id,q.prompt,q.expected,q.version]),snapshot.map(q=>scoreVersion(selectedBank.find(x=>x.id===q.id)??{id:q.id,version:null}))]);
+      const scoring=snapshot.map(q=>scoreVersion(selectedBank.find(x=>x.id===q.id)??{id:q.id,version:null}));
+      const fingerprint=hash([requested,config,'',snapshot.map(q=>[q.id,q.prompt,q.expected,q.version]),scoring]);
       check(!closed,'宿主已停止');
-      const run={id:randomUUID(),requestId:b.requestId,kind:b.action,...(manual?{mode:'manual'}:{}),status:'running',sourceId:source?.id??null,baselineId:base?.id??null,comparable:!!base&&!base.configDrift&&base.fingerprint===fingerprint,fingerprint,comparison:[],config,requested,system:'',questions,attempts:[],startedAt:Date.now(),endedAt:null};
-      updateComparison(run,base,source);save(run);state.runs.unshift(run);
-      const job=active={run,ctrl:new AbortController()};job.done=execute(job);return {runId:run.id};
+      const run={id:randomUUID(),requestId:b.requestId,kind:b.action,...(manual?{mode:'manual'}:{}),status:'running',sourceId:source?.id??null,baselineId:base?.id??null,comparable:!!base&&!base.configDrift&&base.fingerprint===fingerprint,fingerprint,scoring,comparison:[],config,requested,system:'',questions,attempts:[],startedAt:Date.now(),endedAt:null};
+      updateComparison(run,base,source);save(run);
+      const job=active={run,base,source,ctrl:new AbortController()};job.done=execute(job);return {runId:run.id};
     } finally {starting=false;}
   }
   async function invoke(b) {
     check(!closed,'宿主已停止');check(b&&typeof b==='object'&&!Array.isArray(b),'请求无效');
-    if(b.action==='state')return snapshot(b.revision);
+    if(b.action==='state')return b.page===undefined?snapshot(b.revision):pageSnapshot(b);
+    if(b.action==='detail')return detail(b.runId,b.single===true);
+    if(b.action==='exportIndex')return {baselineId:state.baselineId,ids:state.runs.map(r=>r.id)};
     if(b.action==='catalog')return {manualReview:1,providers:llm.listProviders().map(({id,name})=>({id,name}))};
     if(b.action==='models'||b.action==='efforts') {
       check(typeof b.provider==='string'&&llm.listProviders().some(p=>p.id===b.provider),'渠道不存在');

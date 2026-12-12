@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,12 +67,13 @@ test('重放历史题面；评分版本变化不产生退步判断',async t=>{
   const upgraded=createEngine({llm:f.llm,store:openStore(f.dir),bank});
   try {await upgraded.invoke({action:'retest',runId:r.id,requestId:'upgrade'});await upgraded.idle();const replay=(await upgraded.invoke({action:'state'})).runs[0];
     assert.equal(f.calls[8].messages[0].content[0].text,BANK[0].prompt);assert.equal(replay.comparable,false);assert.equal(replay.attempts[0].finish,'unavailable');
+    assert.deepEqual((await upgraded.invoke({action:'detail',runId:replay.id})).differences,[{group:'scoring'}]);
   }finally{await upgraded.close();}
 });
 test('RPC 所有操作都检查调用者身份，非所有者不会触达业务层',async()=>{
   let calls=0;const ctx={};class Service{constructor(context,namespace){this.ctx=context;assert.equal(namespace,'modelCheckup');}}class Err extends Error{constructor(code,message){super(message);this.code=code;}}
   const remote=bindRemote(ctx,{invoke:async b=>{calls++;return b;}},{Remote:()=>{},RemoteError:Err,TypertRemoteService:Service});
-  for(const kind of [undefined,'guest']){ctx.invocation={peer:{principal:{kind}}};for(const action of ['catalog','state','start','cancel','baseline','review'])await assert.rejects(remote.invoke({action}),{code:'remote-access/denied'});}
+  for(const kind of [undefined,'guest']){ctx.invocation={peer:{principal:{kind}}};for(const action of ['catalog','state','detail','exportIndex','start','cancel','baseline','review'])await assert.rejects(remote.invoke({action}),{code:'remote-access/denied'});}
   assert.equal(calls,0);ctx.invocation.peer.principal.kind='owner';assert.deepEqual(await remote.invoke({action:'state'}),{action:'state'});
 });
 test('崩溃恢复仅标记中断，活跃所有者持锁防止第二宿主接管',async t=>{
@@ -105,4 +107,45 @@ test('人工模式指定单题、拒绝无效选择与未完成的评审，允�
   const payload={...request,questionIds:['map']};f.setAnswer(()=>[{type:'text-delta',index:0,text:'partial'},{type:'finish',reason:{kind:'max-tokens'}}]);
   const failed=await f.go('start',payload);assert.equal(failed.attempts[0].status,'unavailable');await assert.rejects(f.engine.invoke({action:'review',runId:failed.id,questionId:'map',verdict:'pass',note:''}),/已完成/);
   f.setAnswer(()=> '另一次回答');const second=await f.go('start',payload);assert.deepEqual(second.questions.map(q=>q.id),['map']);assert.notEqual(second.id,failed.id);assert.equal(second.attempts[0].status,'review');assert.equal(f.calls.length,2);assert.equal(failed.attempts[0].text,'partial');
+});
+
+test('旧库回填后只加载摘要，跨页读取基线和来源，确认记录及导出索引不依赖当前页',async t=>{
+  const f=fixture(t);await f.engine.close();
+  const db=new DatabaseSync(join(f.dir,'dsh-plugin-model-checkup','history.sqlite'));
+  try {
+    const put=db.prepare('INSERT INTO runs VALUES (?,?)');
+    for(let i=0;i<42;i++){
+      const r={id:`r${i}`,requestId:`op${i}`,kind:i===41?'confirm':'start',config,status:'completed',startedAt:1,
+        sourceId:i===41?'r1':null,baselineId:i?'r0':null,comparable:!!i,questions:[BANK[0]],
+        attempts:Array.from({length:i===41?2:1},()=>({questionId:BANK[0].id,status:'pass',text:'private answer',review:{note:'private note'}}))};
+      put.run(r.id,JSON.stringify(r));
+    }
+    db.exec("INSERT INTO baseline VALUES (1,'r0')");
+  } finally {db.close();}
+  const store=openStore(f.dir), reads=[];const get=store.get;store.get=id=>{reads.push(id);return get(id);};
+  const e=createEngine({store,llm:f.llm});t.after(()=>e.close());
+  const page=(page,revision)=>e.invoke({action:'state',page,revision});
+  const first=await page(0);assert.equal(first.total,42);assert.equal(first.pages,3);assert.equal(first.runs.length,20);
+  assert.equal(first.baseline.id,'r0');assert.equal(first.latest.id,'r41');assert.doesNotMatch(JSON.stringify(first),/private|prompt|expected|requestId/);
+  assert.deepEqual(await page(0,first.revision),{unchanged:true});
+  const last=await page(2,first.revision);assert.deepEqual(last.runs.map(r=>r.id),['r1','r0']);assert.equal(last.latest.id,'r41');
+  for(const n of [-1,0.5,3,'0',null])await assert.rejects(page(n),/页码/);
+  const index=await e.invoke({action:'exportIndex'});assert.equal(index.ids.length,42);assert.equal(index.baselineId,'r0');assert.deepEqual(reads,[]);
+  const detail=await e.invoke({action:'detail',runId:'r41'});assert.deepEqual(detail.runs.map(r=>r.id),['r41','r0','r1']);
+  assert.equal(detail.runs[0].attempts[0].text,'private answer');assert.deepEqual(reads,['r41','r0','r1']);
+  assert.deepEqual((await e.invoke({action:'detail',runId:'r1'})).confirmedIds,[BANK[0].id]);
+  assert.equal((await e.invoke({action:'detail',runId:'r1',single:true})).run.id,'r1');
+  await assert.rejects(e.invoke({action:'detail',runId:'unknown'}),/找不到/);assert.equal(f.calls.length,0);
+});
+
+test('比较报告解释请求和解析值、运行漂移；不放松指纹门槛',async t=>{
+  const f=fixture(t),base=await f.go('start',{config});await f.engine.invoke({action:'baseline',runId:base.id});
+  const r=await f.go('start',{config:{...config,temperature:0,maxTokens:500}});
+  const detail=await f.engine.invoke({action:'detail',runId:r.id});
+  assert.deepEqual(detail.differences,['requested','config'].flatMap(group=>[
+    {group,field:'temperature',before:null,after:0},{group,field:'maxTokens',before:null,after:500}]));
+  const prepare=f.llm.prepareCall;f.llm.prepareCall=async c=>prepare({...c,reasoningEffort:'high'});
+  const drift=await f.go('retest',{runId:base.id});assert.equal(drift.comparable,false);
+  assert.deepEqual((await f.engine.invoke({action:'detail',runId:drift.id})).differences,[{group:'actualDrift'}]);
+  assert.ok(drift.comparison.every(x=>x.change==='unavailable'));
 });

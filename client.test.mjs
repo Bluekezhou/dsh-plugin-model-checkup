@@ -81,3 +81,18 @@ test('legacy host keeps manual mode disabled and never submits a manual request'
   const h=setup(empty,{catalog:async()=>({ok:true,value:{manualReview,providers:[{id:'p',name:'Provider'}]}})});await h.flush();const manual=h.find('button','人工评审');assert.ok(manual.props.disabled);assert.ok(h.text().includes('请重启 DSH Web 宿主'));manual.props.onClick();await h.flush();assert.equal(h.find('button','运行所选题目'),undefined);assert.ok(!h.find('button','运行 8 题').props.disabled);assert.equal(h.calls.filter(x=>x.action==='start').length,0);h.close();
  }
 });
+
+test('paged history loads answers only on demand and shows baseline differences across pages',async()=>{
+  const base=run('base',{edge:'pass'}),item=run('item',{edge:'fail'},{baselineId:'base'});
+  const summary=r=>({...r,questions:[{id:'edge'}],attempts:[]});
+  const h=setup(empty,{
+    state:async({page})=>({ok:true,value:{page,pages:2,total:21,revision:`r:${page}`,latest:summary(base),baseline:summary(base),baselineId:base.id,runs:[summary(page?item:base)]}}),
+    detail:async({runId})=>{assert.equal(runId,'item');return {ok:true,value:{runs:[item,base],differences:[{group:'requested',field:'temperature',before:null,after:0},{group:'scoring'}]}};},
+  });
+  await h.flush();await h.click('历史');assert.ok(h.find('button','上一页').props.disabled);await h.click('下一页');
+  assert.ok(h.find('button','下一页').props.disabled);assert.ok(h.text().includes('页码 2 / 2'));assert.ok(!h.text().includes('回答:'));
+  assert.deepEqual(h.calls.filter(b=>b.action==='state').map(b=>b.page),[0,1]);assert.ok(!h.calls.some(b=>b.action==='detail'));
+  await h.click('查看结果');assert.ok(h.text().includes('温度: 渠道默认 → 0'));assert.ok(h.text().includes('评分器版本不同'));
+  assert.ok(h.text().includes('回答:edge:pass'));assert.ok(h.text().includes('回答:edge:fail'));
+  await h.click('历史');await h.click('上一页');assert.ok(h.find('button','上一页').props.disabled);h.close();
+});
